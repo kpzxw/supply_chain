@@ -1,0 +1,545 @@
+from pathlib import Path
+from itertools import product
+from math import ceil
+
+import numpy as np
+import pandas as pd
+from statsmodels.tsa.arima.model import ARIMA
+from statsmodels.tsa.holtwinters import ExponentialSmoothing, SimpleExpSmoothing
+
+
+DATA_DIR = Path(r"C:\Users\zuzia\Downloads\m5-forecasting-accuracy")
+PRODUCT_STORE_COMBINATIONS = [
+    ("HOBBIES_1_001", "CA_1"),
+    ("HOUSEHOLD_1_001", "CA_1"),
+    ("FOODS_1_001", "CA_1"),
+]
+SUMMARY_RESULTS_PATH = DATA_DIR / "forecast_model_search_summary.csv"
+OOS_PROBABILITY_CUTOFF = 0.05
+TEST_WEEKS = 52
+HORIZON_WEEKS = 8
+ROLL_STEP_WEEKS = 4
+MA_WINDOWS = (4, 8, 13, 26)
+SEASONAL_PERIODS = 52
+ARIMA_P_VALUES = (0, 1, 2)
+ARIMA_D_VALUES = (0, 1)
+ES_ALPHAS = (0.05, 0.15, 0.25, 0.35, 0.45)
+HW_SMOOTHING_VALUES = (0.1, 0.3, 0.45)
+CROSTON_ALPHAS = (0.1, 0.3, 0.45)
+OLS_MAX_LAGS = 5
+RACE_ROLLS_PER_STAGE = 3
+RACE_KEEP_FRACTION = 0.5
+RACE_MIN_CANDIDATES = 4
+
+
+def estimate_oos_features(sales, probability_cutoff):
+    zero_sales = sales.eq(0)
+    p_zero = float(zero_sales.mean())
+    run_id = zero_sales.ne(zero_sales.shift(fill_value=False)).cumsum()
+    run_length = zero_sales.groupby(run_id).transform("sum")
+    run_probability = (p_zero ** run_length).where(zero_sales)
+    oos_flag = (
+        zero_sales & (run_probability < probability_cutoff)
+    ).astype(int)
+    return p_zero, run_probability, oos_flag
+
+
+def load_sales_rows(combinations):
+    selected = set(combinations)
+    sales_rows = {}
+    for chunk in pd.read_csv(
+        DATA_DIR / "sales_train_validation.csv",
+        usecols=lambda column: column in {"item_id", "store_id"} or column.startswith("d_"),
+        chunksize=1000,
+    ):
+        matches = chunk.loc[
+            [
+                (item_id, store_id) in selected
+                for item_id, store_id in zip(chunk["item_id"], chunk["store_id"])
+            ]
+        ]
+        for _, row in matches.iterrows():
+            key = (row["item_id"], row["store_id"])
+            if key in sales_rows:
+                raise ValueError(f"Duplicate sales rows found for {key[0]} at {key[1]}.")
+            sales_rows[key] = row
+        if len(sales_rows) == len(selected):
+            break
+
+    missing = selected.difference(sales_rows)
+    if missing:
+        raise ValueError(f"No sales rows found for: {sorted(missing)}")
+    return sales_rows
+
+
+def load_prices(combinations):
+    selected = set(combinations)
+    price_chunks = {combination: [] for combination in selected}
+    for chunk in pd.read_csv(
+        DATA_DIR / "sell_prices.csv",
+        usecols=["store_id", "item_id", "wm_yr_wk", "sell_price"],
+        chunksize=100_000,
+    ):
+        matches = chunk.loc[
+            [
+                (item_id, store_id) in selected
+                for item_id, store_id in zip(chunk["item_id"], chunk["store_id"])
+            ]
+        ]
+        for (item_id, store_id), group in matches.groupby(["item_id", "store_id"]):
+            price_chunks[(item_id, store_id)].append(
+                group[["wm_yr_wk", "sell_price"]]
+            )
+
+    prices = {}
+    for combination, chunks in price_chunks.items():
+        if not chunks:
+            raise ValueError(
+                f"No prices found for {combination[0]} at {combination[1]}."
+            )
+        item_prices = pd.concat(chunks, ignore_index=True)
+        if item_prices["wm_yr_wk"].duplicated().any():
+            raise ValueError(
+                f"Duplicate weekly prices found for {combination[0]} at {combination[1]}."
+            )
+        prices[combination] = item_prices
+    return prices
+
+
+def prepare_weekly_sales(sales_row, prices, calendar, item_id, store_id):
+    day_columns = [column for column in sales_row.index if column.startswith("d_")]
+    daily_sales = pd.DataFrame(
+        {
+            "d": day_columns,
+            "sales": sales_row[day_columns].to_numpy(dtype=float),
+        }
+    ).merge(
+        calendar,
+        on="d",
+        how="left",
+        validate="many_to_one",
+    )
+    if daily_sales["wm_yr_wk"].isna().any():
+        raise ValueError(f"Some daily sales could not be calendar-matched for {item_id} at {store_id}.")
+
+    weekly_sales = (
+        daily_sales.groupby("wm_yr_wk", as_index=False)
+        .agg(week=("date", "min"), sales=("sales", "sum"))
+    )
+    df_weekly = weekly_sales.merge(
+        prices.rename(columns={"sell_price": "price"}),
+        on="wm_yr_wk",
+        how="left",
+        validate="one_to_one",
+    )
+    df_weekly = (
+        df_weekly[["week", "sales", "price"]]
+        .sort_values("week")
+        .reset_index(drop=True)
+    )
+
+    first_sale = df_weekly.index[df_weekly["sales"] > 0]
+    if first_sale.empty:
+        raise ValueError(f"No positive sales found for {item_id} at {store_id}.")
+    return df_weekly.loc[first_sale[0]:].reset_index(drop=True)
+
+
+def add_oos_features(df_weekly):
+    df_weekly = df_weekly.copy()
+    _, run_probability, oos_flag = estimate_oos_features(
+        df_weekly["sales"],
+        OOS_PROBABILITY_CUTOFF,
+    )
+    df_weekly["zero_run_probability"] = run_probability
+    df_weekly["oos_flag"] = oos_flag
+    return df_weekly
+
+
+def forecast_ols(train, future_prices, lag_count):
+    if train["price"].isna().any() or future_prices.isna().any():
+        raise ValueError("OLS requires known prices for training and forecast weeks.")
+
+    _, _, train_oos = estimate_oos_features(
+        train["sales"],
+        OOS_PROBABILITY_CUTOFF,
+    )
+    training_features = {
+        "sales": train["sales"].astype(float),
+        "price": train["price"].astype(float),
+        "oos_flag": train_oos.astype(float),
+    }
+    for lag in range(1, lag_count + 1):
+        training_features[f"lag_{lag}"] = train["sales"].shift(lag).astype(float)
+    training = pd.DataFrame(training_features).dropna()
+    feature_columns = ["price", "oos_flag"] + [
+        f"lag_{lag}" for lag in range(1, lag_count + 1)
+    ]
+    design = np.column_stack(
+        [
+            np.ones(len(training)),
+            training[feature_columns].to_numpy(),
+        ]
+    )
+    coefficients, _, _, _ = np.linalg.lstsq(
+        design,
+        training["sales"].to_numpy(),
+        rcond=None,
+    )
+
+    predictions = []
+    history = train["sales"].astype(float).tolist()
+    for price in future_prices.astype(float):
+        features = np.array(
+            [1.0, price, 0.0]
+            + [history[-lag] for lag in range(1, lag_count + 1)]
+        )
+        prediction = max(float(features @ coefficients), 0.0)
+        predictions.append(prediction)
+        history.append(prediction)
+    return np.asarray(predictions)
+
+
+def forecast_hw(train_sales, horizon, alpha, beta, gamma):
+    if len(train_sales) < SEASONAL_PERIODS:
+        raise ValueError(
+            f"Seasonal HW needs at least {SEASONAL_PERIODS} training weeks."
+        )
+    if len(train_sales) < 2 * SEASONAL_PERIODS:
+        first_season = train_sales.iloc[:SEASONAL_PERIODS].to_numpy(dtype=float)
+        initial_level = float(first_season.mean())
+        model = ExponentialSmoothing(
+            train_sales,
+            trend="add",
+            seasonal="add",
+            seasonal_periods=SEASONAL_PERIODS,
+            initialization_method="known",
+            initial_level=initial_level,
+            initial_trend=0.0,
+            initial_seasonal=(first_season - initial_level).tolist(),
+        )
+    else:
+        model = ExponentialSmoothing(
+            train_sales,
+            trend="add",
+            seasonal="add",
+            seasonal_periods=SEASONAL_PERIODS,
+            initialization_method="estimated",
+        )
+    fitted = model.fit(
+        smoothing_level=alpha,
+        smoothing_trend=beta,
+        smoothing_seasonal=gamma,
+        optimized=False,
+    )
+    return np.maximum(fitted.forecast(horizon).to_numpy(dtype=float), 0.0)
+
+
+def forecast_croston(train_sales, horizon, alpha_demand, alpha_interval):
+    values = train_sales.to_numpy(dtype=float)
+    demand_times = np.flatnonzero(values > 0)
+    if len(demand_times) == 0:
+        return np.zeros(horizon)
+
+    first_time = demand_times[0]
+    demand_size = values[first_time]
+    interval = 1.0
+    last_demand_time = first_time
+    for demand_time in demand_times[1:]:
+        gap = float(demand_time - last_demand_time)
+        demand_size += alpha_demand * (values[demand_time] - demand_size)
+        interval += alpha_interval * (gap - interval)
+        last_demand_time = demand_time
+
+    return np.full(horizon, max(demand_size / interval, 0.0))
+
+
+def build_candidates():
+    candidates = []
+
+    def add_candidate(family, **params):
+        parameter_text = ", ".join(
+            f"{name}={value:.2f}" if isinstance(value, float) else f"{name}={value}"
+            for name, value in params.items()
+        )
+        candidate_id = f"{family}({parameter_text})" if params else family
+        candidates.append(
+            {
+                "candidate_id": candidate_id,
+                "model": family,
+                "params": params,
+            }
+        )
+
+    add_candidate("Mean")
+    for window in MA_WINDOWS:
+        add_candidate("MA", window=window)
+    for p, d, q in product(ARIMA_P_VALUES, ARIMA_D_VALUES, ARIMA_P_VALUES):
+        if (p, d, q) != (0, 0, 0):
+            add_candidate("ARIMA", order=(p, d, q))
+    for alpha in ES_ALPHAS:
+        add_candidate("ES", alpha=alpha)
+    for alpha, beta, gamma in product(
+        HW_SMOOTHING_VALUES,
+        HW_SMOOTHING_VALUES,
+        HW_SMOOTHING_VALUES,
+    ):
+        add_candidate("HW", alpha=alpha, beta=beta, gamma=gamma)
+    for alpha_demand, alpha_interval in product(
+        CROSTON_ALPHAS,
+        CROSTON_ALPHAS,
+    ):
+        add_candidate(
+            "Croston",
+            alpha_demand=alpha_demand,
+            alpha_interval=alpha_interval,
+        )
+    for lag_count in range(1, OLS_MAX_LAGS + 1):
+        add_candidate("OLS", lags=lag_count)
+    return candidates
+
+
+def predict_candidate(candidate, train, future):
+    family = candidate["model"]
+    params = candidate["params"]
+    train_sales = train["sales"].astype(float)
+    horizon = len(future)
+
+    if family == "Mean":
+        predictions = np.full(horizon, train_sales.mean())
+    elif family == "MA":
+        predictions = np.full(
+            horizon,
+            train_sales.tail(params["window"]).mean(),
+        )
+    elif family == "ARIMA":
+        predictions = ARIMA(train_sales, order=params["order"]).fit().forecast(
+            steps=horizon
+        ).to_numpy(dtype=float)
+    elif family == "ES":
+        fitted = SimpleExpSmoothing(
+            train_sales,
+            initialization_method="estimated",
+        ).fit(smoothing_level=params["alpha"], optimized=False)
+        predictions = fitted.forecast(horizon).to_numpy(dtype=float)
+    elif family == "HW":
+        predictions = forecast_hw(
+            train_sales,
+            horizon,
+            params["alpha"],
+            params["beta"],
+            params["gamma"],
+        )
+    elif family == "Croston":
+        predictions = forecast_croston(
+            train_sales,
+            horizon,
+            params["alpha_demand"],
+            params["alpha_interval"],
+        )
+    elif family == "OLS":
+        predictions = forecast_ols(train, future["price"], params["lags"])
+    else:
+        raise ValueError(f"Unknown forecast model: {family}")
+
+    return np.maximum(np.asarray(predictions, dtype=float), 0.0)
+
+
+def score_candidates(forecasts):
+    rows = []
+    for candidate_id, group in forecasts.groupby("candidate_id"):
+        horizon_totals = group.groupby("roll_index", as_index=False).agg(
+            actual=("actual", "sum"),
+            forecast=("forecast", "sum"),
+            horizon_weeks=("horizon", "count"),
+        )
+        if not horizon_totals["horizon_weeks"].eq(HORIZON_WEEKS).all():
+            raise ValueError(
+                f"{candidate_id} has a forecast window shorter than "
+                f"H={HORIZON_WEEKS}."
+            )
+
+        errors = (horizon_totals["actual"] - horizon_totals["forecast"]).abs()
+        nonzero_actuals = horizon_totals["actual"] != 0
+        mape = (
+            100
+            * (
+                errors.loc[nonzero_actuals]
+                / horizon_totals.loc[nonzero_actuals, "actual"].abs()
+            ).mean()
+        )
+        actual_total = horizon_totals["actual"].abs().sum()
+        wmape = 100 * errors.sum() / actual_total if actual_total else np.nan
+        rows.append(
+            {
+                "candidate_id": candidate_id,
+                "horizon_count": len(horizon_totals),
+                "MAPE_pct": mape,
+                "WMAPE_pct": wmape,
+            }
+        )
+    return pd.DataFrame(rows).sort_values(
+        ["WMAPE_pct", "MAPE_pct"]
+    ).reset_index(drop=True)
+
+
+def run_forecasting_workflow(df_weekly, item_id, store_id):
+    if len(df_weekly) <= TEST_WEEKS:
+        raise ValueError(
+            f"Need more than {TEST_WEEKS} weeks to train and evaluate a full-year holdout."
+        )
+
+    first_origin = len(df_weekly) - TEST_WEEKS
+    if first_origin < SEASONAL_PERIODS:
+        raise ValueError(
+            f"The first training window has {first_origin} weeks; seasonal HW needs "
+            f"at least {SEASONAL_PERIODS}. Reduce TEST_WEEKS or the seasonal period."
+        )
+    if df_weekly["price"].isna().any():
+        raise ValueError(f"Missing prices found for {item_id} at {store_id}.")
+
+    origins = [
+        origin
+        for origin in range(first_origin, len(df_weekly), ROLL_STEP_WEEKS)
+        if origin + HORIZON_WEEKS <= len(df_weekly)
+    ]
+    candidates = build_candidates()
+
+    def evaluate_origins(search_candidates, roll_indices):
+        records = []
+        for roll_index in roll_indices:
+            origin = origins[roll_index]
+            train = df_weekly.iloc[:origin].copy()
+            future = df_weekly.iloc[origin : origin + HORIZON_WEEKS].copy()
+            for candidate in search_candidates:
+                predictions = predict_candidate(candidate, train, future)
+                if len(predictions) != len(future) or not np.isfinite(predictions).all():
+                    raise ValueError(
+                        f"Invalid forecast from {candidate['candidate_id']} at "
+                        f"{future['week'].iloc[0].date()} for {item_id} at {store_id}."
+                    )
+                for step, (row_index, prediction) in enumerate(
+                    zip(future.index, predictions),
+                    start=1,
+                ):
+                    records.append(
+                        {
+                            "candidate_id": candidate["candidate_id"],
+                            "model": candidate["model"],
+                            "roll_index": roll_index,
+                            "forecast_origin": train["week"].iloc[-1],
+                            "horizon": step,
+                            "week": df_weekly.loc[row_index, "week"],
+                            "actual": float(df_weekly.loc[row_index, "sales"]),
+                            "forecast": float(prediction),
+                        }
+                    )
+        return records
+
+    all_roll_indices = list(range(len(origins)))
+    df_exhaustive_forecasts = pd.DataFrame(
+        evaluate_origins(candidates, all_roll_indices)
+    )
+    df_exhaustive_metrics = score_candidates(df_exhaustive_forecasts)
+
+    active_candidates = candidates.copy()
+    racing_records = []
+    optimized_fit_count = 0
+    for stage_start in range(0, len(origins), RACE_ROLLS_PER_STAGE):
+        stage_end = min(stage_start + RACE_ROLLS_PER_STAGE, len(origins))
+        stage_roll_indices = list(range(stage_start, stage_end))
+        optimized_fit_count += len(active_candidates) * len(stage_roll_indices)
+        racing_records.extend(
+            evaluate_origins(active_candidates, stage_roll_indices)
+        )
+        active_ids = {
+            candidate["candidate_id"] for candidate in active_candidates
+        }
+        completed = pd.DataFrame(racing_records)
+        completed = completed.loc[completed["candidate_id"].isin(active_ids)]
+        stage_scores = score_candidates(completed)
+
+        if stage_end < len(origins) and len(active_candidates) > RACE_MIN_CANDIDATES:
+            keep_count = max(
+                RACE_MIN_CANDIDATES,
+                ceil(len(active_candidates) * RACE_KEEP_FRACTION),
+            )
+            kept_ids = set(stage_scores.head(keep_count)["candidate_id"])
+            active_candidates = [
+                candidate
+                for candidate in active_candidates
+                if candidate["candidate_id"] in kept_ids
+            ]
+
+    finalist_ids = {
+        candidate["candidate_id"] for candidate in active_candidates
+    }
+    df_racing_forecasts = pd.DataFrame(racing_records)
+    df_racing_forecasts = df_racing_forecasts.loc[
+        df_racing_forecasts["candidate_id"].isin(finalist_ids)
+    ].copy()
+    df_racing_metrics = score_candidates(df_racing_forecasts)
+
+    exhaustive_winner = df_exhaustive_metrics.iloc[0]
+    optimized_winner = df_racing_metrics.iloc[0]
+    exhaustive_fit_count = len(candidates) * len(origins)
+    fits_saved = exhaustive_fit_count - optimized_fit_count
+
+    return {
+        "item_id": item_id,
+        "store_id": store_id,
+        "exhaustive_best_model": exhaustive_winner["candidate_id"],
+        "exhaustive_MAPE_pct": float(exhaustive_winner["MAPE_pct"]),
+        "exhaustive_WMAPE_pct": float(exhaustive_winner["WMAPE_pct"]),
+        "optimized_best_model": optimized_winner["candidate_id"],
+        "optimized_MAPE_pct": float(optimized_winner["MAPE_pct"]),
+        "optimized_WMAPE_pct": float(optimized_winner["WMAPE_pct"]),
+        "same_best_model": (
+            exhaustive_winner["candidate_id"]
+            == optimized_winner["candidate_id"]
+        ),
+        "rolling_origins": len(origins),
+        "horizon_weeks": HORIZON_WEEKS,
+        "exhaustive_candidate_origin_fits": exhaustive_fit_count,
+        "optimized_candidate_origin_fits": optimized_fit_count,
+        "fits_saved": fits_saved,
+        "fits_saved_pct": 100 * fits_saved / exhaustive_fit_count,
+    }
+
+
+def main():
+    if not PRODUCT_STORE_COMBINATIONS:
+        raise ValueError("Configure at least one product-store combination.")
+    if len(set(PRODUCT_STORE_COMBINATIONS)) != len(PRODUCT_STORE_COMBINATIONS):
+        raise ValueError("PRODUCT_STORE_COMBINATIONS contains duplicates.")
+
+    calendar = pd.read_csv(
+        DATA_DIR / "calendar.csv",
+        usecols=["d", "date", "wm_yr_wk"],
+    )
+    calendar["date"] = pd.to_datetime(calendar["date"])
+    sales_rows = load_sales_rows(PRODUCT_STORE_COMBINATIONS)
+    prices = load_prices(PRODUCT_STORE_COMBINATIONS)
+
+    results = []
+    for item_id, store_id in PRODUCT_STORE_COMBINATIONS:
+        df_weekly = prepare_weekly_sales(
+            sales_rows[(item_id, store_id)],
+            prices[(item_id, store_id)],
+            calendar,
+            item_id,
+            store_id,
+        )
+        df_weekly = add_oos_features(df_weekly)
+        results.append(
+            run_forecasting_workflow(df_weekly, item_id, store_id)
+        )
+
+    df_results = pd.DataFrame(results)
+    df_results.to_csv(SUMMARY_RESULTS_PATH, index=False)
+    print(df_results.to_string(index=False))
+    return df_results
+
+
+if __name__ == "__main__":
+    main()
+
