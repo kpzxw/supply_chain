@@ -1,3 +1,9 @@
+"""Forecast selected M5 product-store series and compare candidate models.
+
+The script builds weekly data from the M5 CSV inputs, evaluates models on
+rolling forecast origins, and saves a summary of exhaustive and racing results.
+"""
+
 from pathlib import Path
 from itertools import product
 from math import ceil
@@ -8,34 +14,65 @@ from statsmodels.tsa.arima.model import ARIMA
 from statsmodels.tsa.holtwinters import ExponentialSmoothing, SimpleExpSmoothing
 
 
+# Root directory containing calendar.csv, sales_train_validation.csv, and sell_prices.csv.
 DATA_DIR = Path(r"C:\Users\zuzia\Downloads\m5-forecasting-accuracy")
+OUTPUT_DIR = DATA_DIR / "supply_chain_outputs"
+# Item/store pairs to load and forecast.
 PRODUCT_STORE_COMBINATIONS = [
     ("HOBBIES_1_001", "CA_1"),
     ("HOUSEHOLD_1_001", "CA_1"),
     ("FOODS_1_001", "CA_1"),
 ]
-SUMMARY_RESULTS_PATH = DATA_DIR / "forecast_model_search_summary.csv"
+# Destination for the final model-comparison table.
+SUMMARY_RESULTS_PATH = OUTPUT_DIR / "forecast_model_search_summary.csv"
+# Probabilities below this cutoff mark unusually early zero-sales runs as OOS.
 OOS_PROBABILITY_CUTOFF = 0.05
+# Size of the latest portion reserved for an approximately full-year holdout.
 TEST_WEEKS = 52
-HORIZON_WEEKS = 8
-ROLL_STEP_WEEKS = 4
+HORIZON_WEEKS = 8 # Forecast horizon in weeks
+ROLL_STEP_WEEKS = 4 # Number of weeks to roll the window by
+# Metric used to rank models: "WMAPE", "MAPE", "MAD", or "AVG_BIAS".
+# AVG_BIAS is signed (actual minus forecast); model selection minimizes its absolute value.
+EVALUATION_METRIC = "WMAPE"
+# Candidate moving-average windows, in weeks.
 MA_WINDOWS = (4, 8, 13, 26)
+# Required observations for a seasonal model cycle.
 SEASONAL_PERIODS = 52
+# Grid values for ARIMA's autoregressive, differencing, and moving-average orders.
 ARIMA_P_VALUES = (0, 1, 2)
 ARIMA_D_VALUES = (0, 1)
+# Grid values for Simple Exponential Smoothing.
 ES_ALPHAS = (0.05, 0.15, 0.25, 0.35, 0.45)
+# Grid values for Holt-Winters level, trend, and seasonal smoothing.
 HW_SMOOTHING_VALUES = (0.1, 0.3, 0.45)
+# Grid values for Croston demand-size and inter-demand interval smoothing.
 CROSTON_ALPHAS = (0.1, 0.3, 0.45)
+# Maximum number of weekly sales lags supplied to the OLS model.
 OLS_MAX_LAGS = 5
+# Rolling origins evaluated together in each model-racing stage.
 RACE_ROLLS_PER_STAGE = 3
+# Fraction of candidates retained after a racing stage.
 RACE_KEEP_FRACTION = 0.5
+# Minimum candidate count retained so a stage cannot eliminate too much.
 RACE_MIN_CANDIDATES = 4
 
 
 def estimate_oos_features(sales, probability_cutoff):
+    """Calculate zero-run probabilities and an out-of-sequence sales flag.
+
+    Args:
+        sales: Weekly sales values indexed by observation order.
+        probability_cutoff: Maximum probability of a zero run that is still flagged.
+
+    Returns:
+        A tuple containing the overall zero-sale proportion, each observation's
+        probability of its current zero run, and binary OOS flags.
+    """
+    # Identify every weekly zero and divide the series into consecutive runs.
     zero_sales = sales.eq(0)
     p_zero = float(zero_sales.mean())
     run_id = zero_sales.ne(zero_sales.shift(fill_value=False)).cumsum()
+    # Estimate whether a run reaches the cutoff-probability threshold.
     run_length = zero_sales.groupby(run_id).transform("sum")
     run_probability = (p_zero ** run_length).where(zero_sales)
     oos_flag = (
@@ -44,11 +81,22 @@ def estimate_oos_features(sales, probability_cutoff):
     return p_zero, run_probability, oos_flag
 
 
-def load_sales_rows(combinations):
+def load_sales_rows(combinations, sales_path=None):
+    """Stream the sales file and return only rows for requested item-store pairs.
+
+    Args:
+        combinations: Iterable of ``(item_id, store_id)`` pairs to select.
+        sales_path: Optional sales CSV path; defaults to the validation file.
+
+    Returns:
+        A dictionary keyed by item-store pair, each value being one sales CSV row.
+    """
     selected = set(combinations)
     sales_rows = {}
+    source_path = sales_path or DATA_DIR / "sales_train_validation.csv"
+    # Stream the large sales table so only matching rows are retained.
     for chunk in pd.read_csv(
-        DATA_DIR / "sales_train_validation.csv",
+        source_path,
         usecols=lambda column: column in {"item_id", "store_id"} or column.startswith("d_"),
         chunksize=1000,
     ):
@@ -73,8 +121,17 @@ def load_sales_rows(combinations):
 
 
 def load_prices(combinations):
+    """Stream weekly selling prices and group them by item-store pair.
+
+    Args:
+        combinations: Iterable of ``(item_id, store_id)`` pairs to select.
+
+    Returns:
+        A dictionary mapping each item-store pair to its weekly price table.
+    """
     selected = set(combinations)
     price_chunks = {combination: [] for combination in selected}
+    # Collect price history in chunks for only the selected item-store pairs.
     for chunk in pd.read_csv(
         DATA_DIR / "sell_prices.csv",
         usecols=["store_id", "item_id", "wm_yr_wk", "sell_price"],
@@ -107,7 +164,20 @@ def load_prices(combinations):
 
 
 def prepare_weekly_sales(sales_row, prices, calendar, item_id, store_id):
+    """Convert a daily sales row into a post-first-sale weekly sales table.
+
+    Args:
+        sales_row: One sales training row containing daily ``d_*`` columns.
+        prices: Weekly price rows for this item-store pair.
+        calendar: Mapping of day IDs to dates and M5 week numbers.
+        item_id: Item identifier used in validation messages.
+        store_id: Store identifier used in validation messages.
+
+    Returns:
+        Weekly rows with ``week``, ``sales``, and ``price`` columns.
+    """
     day_columns = [column for column in sales_row.index if column.startswith("d_")]
+    # Expand the one wide sales row into a day-level table.
     daily_sales = pd.DataFrame(
         {
             "d": day_columns,
@@ -122,6 +192,7 @@ def prepare_weekly_sales(sales_row, prices, calendar, item_id, store_id):
     if daily_sales["wm_yr_wk"].isna().any():
         raise ValueError(f"Some daily sales could not be calendar-matched for {item_id} at {store_id}.")
 
+    # Sum days into calendar weeks and attach the matching selling price.
     weekly_sales = (
         daily_sales.groupby("wm_yr_wk", as_index=False)
         .agg(week=("date", "min"), sales=("sales", "sum"))
@@ -138,6 +209,7 @@ def prepare_weekly_sales(sales_row, prices, calendar, item_id, store_id):
         .reset_index(drop=True)
     )
 
+    # Remove the leading period before the first positive sale.
     first_sale = df_weekly.index[df_weekly["sales"] > 0]
     if first_sale.empty:
         raise ValueError(f"No positive sales found for {item_id} at {store_id}.")
@@ -145,6 +217,14 @@ def prepare_weekly_sales(sales_row, prices, calendar, item_id, store_id):
 
 
 def add_oos_features(df_weekly):
+    """Append out-of-sequence probability and flag columns to weekly data.
+
+    Args:
+        df_weekly: Weekly table containing a ``sales`` column.
+
+    Returns:
+        A copy of the table with ``zero_run_probability`` and ``oos_flag`` added.
+    """
     df_weekly = df_weekly.copy()
     _, run_probability, oos_flag = estimate_oos_features(
         df_weekly["sales"],
@@ -156,9 +236,20 @@ def add_oos_features(df_weekly):
 
 
 def forecast_ols(train, future_prices, lag_count):
+    """Fit least-squares regression and recursively forecast future weeks.
+
+    Args:
+        train: Historical weekly table with ``sales`` and ``price`` columns.
+        future_prices: Known selling prices for the forecast horizon.
+        lag_count: Number of prior weekly sales observations used as features.
+
+    Returns:
+        A NumPy array containing one nonnegative forecast per future week.
+    """
     if train["price"].isna().any() or future_prices.isna().any():
         raise ValueError("OLS requires known prices for training and forecast weeks.")
 
+    # Price and OOS status are exogenous features; sales lags are autoregressive features.
     _, _, train_oos = estimate_oos_features(
         train["sales"],
         OOS_PROBABILITY_CUTOFF,
@@ -174,6 +265,7 @@ def forecast_ols(train, future_prices, lag_count):
     feature_columns = ["price", "oos_flag"] + [
         f"lag_{lag}" for lag in range(1, lag_count + 1)
     ]
+    # Solve an intercept-inclusive least-squares design matrix.
     design = np.column_stack(
         [
             np.ones(len(training)),
@@ -188,6 +280,7 @@ def forecast_ols(train, future_prices, lag_count):
 
     predictions = []
     history = train["sales"].astype(float).tolist()
+    # Recurse through the horizon, using earlier predictions as future lag inputs.
     for price in future_prices.astype(float):
         features = np.array(
             [1.0, price, 0.0]
@@ -200,6 +293,18 @@ def forecast_ols(train, future_prices, lag_count):
 
 
 def forecast_hw(train_sales, horizon, alpha, beta, gamma):
+    """Fit an additive Holt-Winters model and return a bounded forecast.
+
+    Args:
+        train_sales: Historical weekly sales series.
+        horizon: Number of future weekly observations to forecast.
+        alpha: Level smoothing coefficient.
+        beta: Trend smoothing coefficient.
+        gamma: Seasonal smoothing coefficient.
+
+    Returns:
+        A NumPy array of nonnegative seasonal forecasts.
+    """
     if len(train_sales) < SEASONAL_PERIODS:
         raise ValueError(
             f"Seasonal HW needs at least {SEASONAL_PERIODS} training weeks."
@@ -235,11 +340,23 @@ def forecast_hw(train_sales, horizon, alpha, beta, gamma):
 
 
 def forecast_croston(train_sales, horizon, alpha_demand, alpha_interval):
+    """Apply the Croston intermittent-demand forecast.
+
+    Args:
+        train_sales: Historical weekly sales series with possible zero-demand periods.
+        horizon: Number of future weekly observations to forecast.
+        alpha_demand: Smoothing coefficient for positive-demand size.
+        alpha_interval: Smoothing coefficient for intervals between positive demands.
+
+    Returns:
+        A constant NumPy forecast repeated for every future week.
+    """
     values = train_sales.to_numpy(dtype=float)
     demand_times = np.flatnonzero(values > 0)
     if len(demand_times) == 0:
         return np.zeros(horizon)
 
+    # Initialize positive demand size and the first interval between demands.
     first_time = demand_times[0]
     demand_size = values[first_time]
     interval = 1.0
@@ -250,13 +367,56 @@ def forecast_croston(train_sales, horizon, alpha_demand, alpha_interval):
         interval += alpha_interval * (gap - interval)
         last_demand_time = demand_time
 
+    # Croston assumes the estimated mean demand rate is constant across the horizon.
     return np.full(horizon, max(demand_size / interval, 0.0))
 
 
-def build_candidates():
+def candidate_minimum_training_weeks(candidate):
+    """Return the minimum history length needed by a candidate model.
+
+    Args:
+        candidate: Candidate dictionary containing its family and parameters.
+
+    Returns:
+        Minimum weekly observations required for a meaningful fit.
+    """
+    family = candidate["model"]
+    params = candidate["params"]
+    if family == "Naive":
+        return 1
+    if family == "Mean":
+        return 2
+    if family == "MA":
+        return params["window"]
+    if family == "ARIMA":
+        p, d, q = params["order"]
+        return max(3, p + d + q + 1)
+    if family == "ES":
+        return 2
+    if family == "HW":
+        return SEASONAL_PERIODS
+    if family == "Croston":
+        return 2
+    if family == "OLS":
+        return 2 * params["lags"] + 3
+    raise ValueError(f"Unknown forecast model: {family}")
+
+
+def build_candidates(available_training_weeks=1):
+    """Construct candidates supported by the available training history.
+
+    Returns:
+        Candidate dictionaries whose minimum data requirements are met.
+    """
     candidates = []
 
     def add_candidate(family, **params):
+        """Create a readable candidate ID and append a model configuration.
+
+        Args:
+            family: Model family name, such as Mean or ARIMA.
+            **params: Model-specific named parameters.
+        """
         parameter_text = ", ".join(
             f"{name}={value:.2f}" if isinstance(value, float) else f"{name}={value}"
             for name, value in params.items()
@@ -270,6 +430,8 @@ def build_candidates():
             }
         )
 
+    # Include the single-observation fallback and each configured model grid.
+    add_candidate("Naive")
     add_candidate("Mean")
     for window in MA_WINDOWS:
         add_candidate("MA", window=window)
@@ -295,16 +457,33 @@ def build_candidates():
         )
     for lag_count in range(1, OLS_MAX_LAGS + 1):
         add_candidate("OLS", lags=lag_count)
-    return candidates
+    return [
+        candidate
+        for candidate in candidates
+        if candidate_minimum_training_weeks(candidate) <= available_training_weeks
+    ]
 
 
 def predict_candidate(candidate, train, future):
+    """Dispatch one candidate and generate forecasts for a forecast origin.
+
+    Args:
+        candidate: Model dictionary containing ``model`` and ``params``.
+        train: Historical rows available before the forecast origin.
+        future: Future horizon rows, including known prices and actual sales.
+
+    Returns:
+        A NumPy array of nonnegative forecast values for the horizon.
+    """
     family = candidate["model"]
     params = candidate["params"]
     train_sales = train["sales"].astype(float)
     horizon = len(future)
 
-    if family == "Mean":
+    # Dispatch model-specific fitting and prediction logic.
+    if family == "Naive":
+        predictions = np.full(horizon, train_sales.iloc[-1])
+    elif family == "Mean":
         predictions = np.full(horizon, train_sales.mean())
     elif family == "MA":
         predictions = np.full(
@@ -344,8 +523,30 @@ def predict_candidate(candidate, train, future):
     return np.maximum(np.asarray(predictions, dtype=float), 0.0)
 
 
-def score_candidates(forecasts):
+def score_candidates(forecasts, evaluation_metric=EVALUATION_METRIC):
+    """Aggregate horizon forecasts and rank candidates using the selected metric.
+
+    Args:
+        forecasts: Forecast records for all candidates and rolling origins.
+        evaluation_metric: Metric key used to select and sort model candidates.
+
+    Returns:
+        Candidate metrics, including all supported measures, sorted best to worst.
+    """
+    metric_columns = {
+        "AVG_BIAS": "AVG_BIAS",
+        "MAD": "MAD",
+        "MAPE": "MAPE_pct",
+        "WMAPE": "WMAPE_pct",
+    }
+    if evaluation_metric not in metric_columns:
+        raise ValueError(
+            f"Unknown evaluation metric {evaluation_metric!r}. Choose one of "
+            f"{', '.join(metric_columns)}."
+        )
+
     rows = []
+    # Combine the forecast steps from each horizon before measuring total error.
     for candidate_id, group in forecasts.groupby("candidate_id"):
         horizon_totals = group.groupby("roll_index", as_index=False).agg(
             actual=("actual", "sum"),
@@ -358,7 +559,8 @@ def score_candidates(forecasts):
                 f"H={HORIZON_WEEKS}."
             )
 
-        errors = (horizon_totals["actual"] - horizon_totals["forecast"]).abs()
+        signed_errors = horizon_totals["actual"] - horizon_totals["forecast"]
+        errors = signed_errors.abs()
         nonzero_actuals = horizon_totals["actual"] != 0
         mape = (
             100
@@ -369,42 +571,87 @@ def score_candidates(forecasts):
         )
         actual_total = horizon_totals["actual"].abs().sum()
         wmape = 100 * errors.sum() / actual_total if actual_total else np.nan
+        average_bias = signed_errors.mean()
+        mad = errors.mean()
         rows.append(
             {
                 "candidate_id": candidate_id,
                 "horizon_count": len(horizon_totals),
+                "AVG_BIAS": average_bias,
+                "MAD": mad,
                 "MAPE_pct": mape,
                 "WMAPE_pct": wmape,
             }
         )
-    return pd.DataFrame(rows).sort_values(
-        ["WMAPE_pct", "MAPE_pct"]
-    ).reset_index(drop=True)
+
+    scores = pd.DataFrame(rows)
+    selected_column = metric_columns[evaluation_metric]
+    # Bias is signed, so rank by its magnitude rather than preferring a large negative bias.
+    scores["_selection_score"] = (
+        scores[selected_column].abs()
+        if evaluation_metric == "AVG_BIAS"
+        else scores[selected_column]
+    )
+    tie_breakers = ["MAD", "MAPE_pct", "WMAPE_pct"]
+    tie_breakers = [column for column in tie_breakers if column != selected_column]
+    return scores.sort_values(
+        ["_selection_score"] + tie_breakers,
+        na_position="last",
+    ).drop(columns="_selection_score").reset_index(drop=True)
 
 
-def run_forecasting_workflow(df_weekly, item_id, store_id):
+def run_forecasting_workflow(
+    df_weekly,
+    item_id,
+    store_id,
+    evaluation_metric=EVALUATION_METRIC,
+):
+    """Run rolling-origin evaluation and candidate racing for one series.
+
+    Args:
+        df_weekly: Prepared weekly table with ``week``, ``sales``, and ``price``.
+        item_id: Item identifier used for errors and result fields.
+        store_id: Store identifier used for errors and result fields.
+        evaluation_metric: Metric used to rank model candidates.
+
+    Returns:
+        A result dictionary comparing exhaustive and racing model selections.
+    """
     if len(df_weekly) <= TEST_WEEKS:
         raise ValueError(
             f"Need more than {TEST_WEEKS} weeks to train and evaluate a full-year holdout."
         )
+    if evaluation_metric not in {"AVG_BIAS", "MAD", "MAPE", "WMAPE"}:
+        raise ValueError(
+            "evaluation_metric must be one of: AVG_BIAS, MAD, MAPE, WMAPE."
+        )
 
     first_origin = len(df_weekly) - TEST_WEEKS
-    if first_origin < SEASONAL_PERIODS:
-        raise ValueError(
-            f"The first training window has {first_origin} weeks; seasonal HW needs "
-            f"at least {SEASONAL_PERIODS}. Reduce TEST_WEEKS or the seasonal period."
-        )
     if df_weekly["price"].isna().any():
         raise ValueError(f"Missing prices found for {item_id} at {store_id}.")
 
+    # Build all valid rolling forecast origins, in the latest TEST_WEEKS window.
     origins = [
         origin
         for origin in range(first_origin, len(df_weekly), ROLL_STEP_WEEKS)
         if origin + HORIZON_WEEKS <= len(df_weekly)
     ]
-    candidates = build_candidates()
+    candidates = build_candidates(first_origin)
+    if not candidates:
+        raise ValueError(
+            f"No forecast candidates have enough training data for {item_id} at {store_id}."
+        )
 
     def evaluate_origins(search_candidates, roll_indices):
+        """Evaluate candidate models at selected origins and flatten the predictions.
+
+        Args:
+            search_candidates: Candidate dictionaries to evaluate.
+            roll_indices: Indices into the shared ``origins`` list.
+
+        Returns:
+            Long-form forecast records containing actual and predicted weekly totals.
+        """
         records = []
         for roll_index in roll_indices:
             origin = origins[roll_index]
@@ -436,14 +683,19 @@ def run_forecasting_workflow(df_weekly, item_id, store_id):
         return records
 
     all_roll_indices = list(range(len(origins)))
+    # Exhaustive reference pass: fit every candidate at every forecast origin.
     df_exhaustive_forecasts = pd.DataFrame(
         evaluate_origins(candidates, all_roll_indices)
     )
-    df_exhaustive_metrics = score_candidates(df_exhaustive_forecasts)
+    df_exhaustive_metrics = score_candidates(
+        df_exhaustive_forecasts,
+        evaluation_metric,
+    )
 
     active_candidates = candidates.copy()
     racing_records = []
     optimized_fit_count = 0
+    # Racing pass: evaluate all candidates only for the current stage.
     for stage_start in range(0, len(origins), RACE_ROLLS_PER_STAGE):
         stage_end = min(stage_start + RACE_ROLLS_PER_STAGE, len(origins))
         stage_roll_indices = list(range(stage_start, stage_end))
@@ -456,8 +708,9 @@ def run_forecasting_workflow(df_weekly, item_id, store_id):
         }
         completed = pd.DataFrame(racing_records)
         completed = completed.loc[completed["candidate_id"].isin(active_ids)]
-        stage_scores = score_candidates(completed)
+        stage_scores = score_candidates(completed, evaluation_metric)
 
+        # Retain a fraction of the strongest candidates for later stages.
         if stage_end < len(origins) and len(active_candidates) > RACE_MIN_CANDIDATES:
             keep_count = max(
                 RACE_MIN_CANDIDATES,
@@ -473,24 +726,46 @@ def run_forecasting_workflow(df_weekly, item_id, store_id):
     finalist_ids = {
         candidate["candidate_id"] for candidate in active_candidates
     }
+    # Restrict racing forecasts to finalists before producing its final metrics.
     df_racing_forecasts = pd.DataFrame(racing_records)
     df_racing_forecasts = df_racing_forecasts.loc[
         df_racing_forecasts["candidate_id"].isin(finalist_ids)
     ].copy()
-    df_racing_metrics = score_candidates(df_racing_forecasts)
+    df_racing_metrics = score_candidates(
+        df_racing_forecasts,
+        evaluation_metric,
+    )
 
     exhaustive_winner = df_exhaustive_metrics.iloc[0]
     optimized_winner = df_racing_metrics.iloc[0]
+    selected_metric_column = {
+        "AVG_BIAS": "AVG_BIAS",
+        "MAD": "MAD",
+        "MAPE": "MAPE_pct",
+        "WMAPE": "WMAPE_pct",
+    }[evaluation_metric]
+    # Compare fit cost against the exhaustive baseline.
     exhaustive_fit_count = len(candidates) * len(origins)
     fits_saved = exhaustive_fit_count - optimized_fit_count
 
     return {
         "item_id": item_id,
         "store_id": store_id,
+        "evaluation_metric": evaluation_metric,
         "exhaustive_best_model": exhaustive_winner["candidate_id"],
+        "exhaustive_selected_metric_value": float(
+            exhaustive_winner[selected_metric_column]
+        ),
+        "exhaustive_AVG_BIAS": float(exhaustive_winner["AVG_BIAS"]),
+        "exhaustive_MAD": float(exhaustive_winner["MAD"]),
         "exhaustive_MAPE_pct": float(exhaustive_winner["MAPE_pct"]),
         "exhaustive_WMAPE_pct": float(exhaustive_winner["WMAPE_pct"]),
         "optimized_best_model": optimized_winner["candidate_id"],
+        "optimized_selected_metric_value": float(
+            optimized_winner[selected_metric_column]
+        ),
+        "optimized_AVG_BIAS": float(optimized_winner["AVG_BIAS"]),
+        "optimized_MAD": float(optimized_winner["MAD"]),
         "optimized_MAPE_pct": float(optimized_winner["MAPE_pct"]),
         "optimized_WMAPE_pct": float(optimized_winner["WMAPE_pct"]),
         "same_best_model": (
@@ -499,6 +774,7 @@ def run_forecasting_workflow(df_weekly, item_id, store_id):
         ),
         "rolling_origins": len(origins),
         "horizon_weeks": HORIZON_WEEKS,
+        "eligible_candidate_count": len(candidates),
         "exhaustive_candidate_origin_fits": exhaustive_fit_count,
         "optimized_candidate_origin_fits": optimized_fit_count,
         "fits_saved": fits_saved,
@@ -507,10 +783,15 @@ def run_forecasting_workflow(df_weekly, item_id, store_id):
 
 
 def main():
+    """Load inputs, process each configured product-store pair, and save summary results."""
     if not PRODUCT_STORE_COMBINATIONS:
         raise ValueError("Configure at least one product-store combination.")
     if len(set(PRODUCT_STORE_COMBINATIONS)) != len(PRODUCT_STORE_COMBINATIONS):
         raise ValueError("PRODUCT_STORE_COMBINATIONS contains duplicates.")
+    if EVALUATION_METRIC not in {"AVG_BIAS", "MAD", "MAPE", "WMAPE"}:
+        raise ValueError(
+            "EVALUATION_METRIC must be one of: AVG_BIAS, MAD, MAPE, WMAPE."
+        )
 
     calendar = pd.read_csv(
         DATA_DIR / "calendar.csv",
@@ -530,11 +811,22 @@ def main():
             store_id,
         )
         df_weekly = add_oos_features(df_weekly)
+        if len(df_weekly) <= TEST_WEEKS:
+            print(
+                f"Skipping {item_id} at {store_id}: {len(df_weekly)} usable weeks; "
+                f"at least {TEST_WEEKS + 1} are required."
+            )
+            continue
         results.append(
             run_forecasting_workflow(df_weekly, item_id, store_id)
         )
 
+    if not results:
+        raise ValueError(
+            f"No product-store series have more than {TEST_WEEKS} usable weeks."
+        )
     df_results = pd.DataFrame(results)
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     df_results.to_csv(SUMMARY_RESULTS_PATH, index=False)
     print(df_results.to_string(index=False))
     return df_results
