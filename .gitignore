@@ -1,0 +1,4 @@
+__pycache__/
+*.py[cod]
+07_results/
+08_tests/
