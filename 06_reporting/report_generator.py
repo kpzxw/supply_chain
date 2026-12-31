@@ -1697,6 +1697,38 @@ def build_aggregated_html_report(
         if "item_id" in execution_summary
         else 0
     )
+    failure_details = execution_summary.loc[
+        execution_summary.get(
+            "status",
+            pd.Series(dtype=str),
+        ).eq("failed")
+    ].copy()
+    failure_columns = [
+        "item_id",
+        "store_id",
+        "failure_step",
+        "error_type",
+        "error_message",
+    ]
+    for column in failure_columns:
+        if column not in failure_details:
+            failure_details[column] = "Not recorded"
+    failure_details_html = (
+        "<h3>Failed attempts and failing steps</h3>"
+        + _report_table(
+            failure_details,
+            failure_columns,
+            {
+                "item_id": "Product",
+                "store_id": "Store",
+                "failure_step": "Step that failed",
+                "error_type": "Error type",
+                "error_message": "Error details",
+            },
+        )
+        if not failure_details.empty
+        else ""
+    )
 
     primary_forecasts = forecasting_results.loc[
         forecasting_results.get(
@@ -2502,8 +2534,9 @@ def build_aggregated_html_report(
       <li>Demand-weighted achieved fill rate: {html.escape(service_text)} at a {target_service_level:.0%} expected cycle-service target.</li>
       <li>Failed series: {failed_count:,}; skipped series: {skipped_count:,}. Details are in <code>failed_products.csv</code> and <code>execution_summary.csv</code>.</li>
     </ul>
+    {failure_details_html}
     <h3>Overall and per-store comparison</h3>
-    <p>The Overall row is aggregated across both configured stores; each store row is calculated independently using the same product-level results and expected cycle-service target.</p>
+    <p>The Overall row is aggregated across all configured stores; each store row is calculated independently using the same product-level results and expected cycle-service target.</p>
     <div class="table-wrap">{_report_table(store_summaries, store_final_columns, store_final_labels)}</div>
     <p>Complete product-level exports: <a href="forecasting_results.csv">forecasting_results.csv</a>,
       <a href="inventory_results.csv">inventory_results.csv</a>,

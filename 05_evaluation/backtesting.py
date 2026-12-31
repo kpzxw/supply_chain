@@ -138,15 +138,22 @@ def run_product_experiments(
     forecast_example_callback=None,
     product_overview_callback=None,
     stage_timers=None,
+    failure_step_callback=None,
 ):
     """Select models and score service-level inventory scenarios per product-store."""
     if stage_timers is None:
         stage_timers = {}
+
+    def set_failure_step(step):
+        if failure_step_callback is not None:
+            failure_step_callback(step)
+
     daily_columns = [
         column
         for column in evaluation_row.index
         if column.startswith("d_")
     ]
+    set_failure_step("Prepare weekly sales and features")
     with _track_time(stage_timers, "data_preparation_seconds"):
         weekly_data = prepare_weekly_sales(
             evaluation_row,
@@ -177,8 +184,10 @@ def run_product_experiments(
     }
     if product_overview_callback is not None:
         product_overview_callback(data_overview)
+    set_failure_step("Validate prices and usable history")
     if weekly_data["price"].isna().any():
         raise ValueError(f"Missing prices found for {item_id} at {store_id}.")
+    set_failure_step("Validate configured history and evaluation windows")
     selection_window_weeks, selection_origin_count = resolve_rolling_window(
         MODEL_SELECTION_WEEKS,
         HORIZON_WEEKS,
@@ -240,6 +249,7 @@ def run_product_experiments(
         selection_data["sales"],
     )
     with _track_time(stage_timers, "forecast_selection_seconds"):
+        set_failure_step("Build eligible forecasting candidates")
         candidate_grid = {
             candidate["candidate_id"]: candidate
             for candidate in build_candidates(selection_start_index)
@@ -248,6 +258,7 @@ def run_product_experiments(
     primary_forecast_example = None
 
     for metric in EVALUATION_METRIC:
+        set_failure_step(f"Select forecasting model ({metric})")
         with _track_time(stage_timers, "forecast_selection_seconds"):
             selection_result = run_forecasting_workflow(
                 selection_data,
@@ -292,6 +303,7 @@ def run_product_experiments(
             }
         else:
             forecast_metrics = scored_forecast
+        set_failure_step(f"Estimate forecast error sigma ({metric})")
         with _track_time(stage_timers, "inventory_simulation_seconds"):
             initial_sigma, historical_errors = estimate_protection_error_sigma(
                 candidate,
@@ -302,6 +314,9 @@ def run_product_experiments(
             )
 
         for target in SERVICE_LEVEL_TARGETS:
+            set_failure_step(
+                f"Simulate inventory ({metric}, {target:.0%} service target)"
+            )
             full_simulation_weeks = (
                 selection_window_weeks + evaluation_window_weeks
             )
@@ -370,6 +385,7 @@ def run_product_experiments(
             results.append(evaluation_summary)
 
     if primary_forecast_example is not None:
+        set_failure_step("Finalize forecast example")
         forecast_example_callback(primary_forecast_example)
     return results, data_overview
 
@@ -532,6 +548,7 @@ def run_evaluation():
         "item_id",
         "store_id",
         "status",
+        "failure_step",
         "error_type",
         "error_message",
         "daily_observations",
@@ -626,6 +643,7 @@ def run_evaluation():
             "item_id",
             "store_id",
             "status",
+            "failure_step",
             "error_type",
             "error_message",
         ]
@@ -656,7 +674,10 @@ def run_evaluation():
                 processed += 1
                 product_results = []
                 product_overview = None
-                product_context = {"overview": None}
+                product_context = {
+                    "overview": None,
+                    "failure_step": "Validate evaluation data prefix",
+                }
                 product_timers = {
                     "data_preparation_seconds": 0.0,
                     "forecast_selection_seconds": 0.0,
@@ -671,6 +692,9 @@ def run_evaluation():
                 def capture_product_overview(overview):
                     product_context["overview"] = overview
 
+                def capture_product_step(step):
+                    product_context["failure_step"] = step
+
                 try:
                     with _track_time(
                         product_timers,
@@ -680,6 +704,9 @@ def run_evaluation():
                             validation_row,
                             evaluation_row,
                         )
+                    product_context["failure_step"] = (
+                        "Run product forecasting and inventory evaluation"
+                    )
                     product_results, product_overview = run_product_experiments(
                         evaluation_row,
                         prices.get(
@@ -695,9 +722,13 @@ def run_evaluation():
                         forecast_example_callback=retain_example,
                         product_overview_callback=capture_product_overview,
                         stage_timers=product_timers,
+                        failure_step_callback=capture_product_step,
                     )
                     if not product_results:
                         status = "skipped"
+                        product_context["failure_step"] = (
+                            "Validate usable history and configured windows"
+                        )
                         usable_weeks = (
                             product_overview.get("usable_weeks", 0)
                             if product_overview
@@ -710,6 +741,9 @@ def run_evaluation():
                             "weeks."
                         )
                     elif len(product_results) != expected_scenarios:
+                        product_context["failure_step"] = (
+                            "Validate product result scenarios"
+                        )
                         raise ValueError(
                             f"Expected {expected_scenarios} scenarios, got "
                             f"{len(product_results)}."
@@ -719,6 +753,9 @@ def run_evaluation():
                             ["evaluation_metric", "target_service_level"]
                         ].drop_duplicates()
                     ) != expected_scenarios:
+                        product_context["failure_step"] = (
+                            "Validate unique metric/service scenarios"
+                        )
                         raise ValueError(
                             "Product results do not contain the selected metric/"
                             "service-target scenarios exactly once."
@@ -728,24 +765,32 @@ def run_evaluation():
                             ["item_id", "store_id", "evaluation_metric"]
                         )
                     ) != len(EVALUATION_METRIC):
+                        product_context["failure_step"] = (
+                            "Validate unique forecast selections"
+                        )
                         raise ValueError(
                             "Product results do not contain one selection for each "
                             "configured forecasting metric."
                         )
                     elif set(forecast_columns).difference(product_results[0]):
+                        product_context["failure_step"] = (
+                            "Validate forecast export columns"
+                        )
                         raise ValueError(
                             "Product results are missing forecast export fields: "
                             f"{sorted(set(forecast_columns).difference(product_results[0]))}."
                         )
                 except Exception as error:
                     status = "failed"
+                    failure_step = product_context["failure_step"]
                     error_type = type(error).__name__
                     error_message = str(error)
                     product_results = []
                     product_overview = product_context["overview"]
                     print(
                         f"Product {processed:,}/{total_products:,} failed "
-                        f"({item_id}, {store_id}): {error_type}: "
+                        f"({item_id}, {store_id}) at {failure_step}: "
+                        f"{error_type}: "
                         f"{error_message[:240]}"
                     )
 
@@ -795,6 +840,7 @@ def run_evaluation():
                                 "item_id": item_id,
                                 "store_id": store_id,
                                 "status": status,
+                                "failure_step": failure_step,
                                 "error_type": error_type,
                                 "error_message": error_message,
                             }
@@ -816,6 +862,9 @@ def run_evaluation():
                         "item_id": item_id,
                         "store_id": store_id,
                         "status": status,
+                        "failure_step": (
+                            failure_step if status == "failed" else ""
+                        ),
                         "error_type": error_type,
                         "error_message": error_message,
                     }
@@ -1017,7 +1066,8 @@ def run_evaluation():
         raise RuntimeError(
             f"Evaluation is incomplete: {failed_count} failed and "
             f"{skipped_count} skipped product-store series. See "
-            f"{FAILED_PRODUCTS_PATH} and {EXECUTION_SUMMARY_PATH}."
+            f"{REPORT_PATH} for failed steps, plus {FAILED_PRODUCTS_PATH} "
+            f"and {EXECUTION_SUMMARY_PATH} for details."
         )
     return inventory_results, aggregate
 
